@@ -19,6 +19,7 @@ const nodeCrypto = require('crypto');
 const { setTimeout: sleep } = require('timers/promises');
 const { once } = require('events');
 const { normalizeForwardHeaders } = require('./utils.cjs');
+const routeVertexIngress = require('./vertex-ingress.cjs').createRoute();
 
 const MODEL_JOB_DEFAULT_TIMEOUT_MS = 600000;
 const MODEL_JOB_MAX_TIMEOUT_MS = 3600000;
@@ -68,7 +69,7 @@ function requestUpstreamStream(targetUrl, arg) {
         const parsedUrl = new URL(targetUrl);
         const client = parsedUrl.protocol === 'https:' ? https : http;
         const headers = { ...arg.headers };
-        if (!headers['host']) {
+        if (arg.ingressIp || !headers['host']) {
             headers['host'] = parsedUrl.host;
         }
         if (arg.bodyBuffer) {
@@ -85,6 +86,10 @@ function requestUpstreamStream(targetUrl, arg) {
 
         const req = client.request(parsedUrl, {
             method: arg.method,
+            ...(arg.ingressIp ? {
+                agent: false, family: 4, servername: parsedUrl.hostname,
+                lookup: (_host, _options, callback) => callback(null, arg.ingressIp, 4),
+            } : {}),
             headers
         }, (res) => {
             if (settled) {
@@ -436,7 +441,10 @@ function createModelJobs(opts = {}) {
         ws.on('error', (err) => { writeError = writeError || err; });
         let error = null;
         try {
-            const upstream = await requestUpstreamStream(arg.targetUrl, {
+            const transport = process.env.POCKETRISU_VERTEX_US_INGRESS === '1'
+                ? (url, options) => routeVertexIngress(url, options, requestUpstreamStream)
+                : requestUpstreamStream;
+            const upstream = await transport(arg.targetUrl, {
                 method: arg.method,
                 headers: arg.headers,
                 bodyBuffer: arg.bodyBuffer,

@@ -1,0 +1,17 @@
+name: pocketrisu-vertex-local
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile.vertex
+    image: pocketrisu-vertex-local:1.18.0
+    environment:
+      POCKETRISU_VERTEX_US_INGRESS: "1"
+    ports:
+      - "127.0.0.1:6101:6001"
+    volumes:
+      - save:/app/save
+      - backups:/app/backups
+volumes:
+  save: {}
+  backups: {}

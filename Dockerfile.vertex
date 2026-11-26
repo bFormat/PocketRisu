@@ -1,0 +1,2 @@
+FROM ghcr.io/pocketrisu/pocketrisu@sha256:7709b3f2300ddd17ef79e079aae99117a4efefd08230a3a18879b8e083ed03ee
+COPY server/node/model-jobs.cjs server/node/vertex-ingress.cjs /app/server/node/
