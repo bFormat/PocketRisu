@@ -15,7 +15,11 @@ US ECS hints (central, west, east). DNS A records are cached for at most ten
 minutes. The destination IP can change; TLS hostname and request URL do not.
 Labels identify the DNS hints, not where Google performs inference.
 Capacity-related 429s put the project/region and project/IP on cooldown for
-ten minutes. No second account is used. A server Retry-After, quota error,
+ten minutes while other candidates remain. After capacity errors on all three
+hints, the project's region and IP cooldowns reset together. The current job
+returns the last 429. A new job may try again after 5 seconds; consecutive
+failed cycles double this delay up to 60 seconds. Success resets the delay.
+No second account is used. A server Retry-After, quota error,
 unknown 429, or started success stream is returned without trying another IP.
 Region/IP cooldowns and DNS caches reset when the process restarts.
 
