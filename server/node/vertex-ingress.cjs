@@ -48,6 +48,11 @@ async function inspect429(response) {
 
 function createRoute(resolve = addresses, log = line => console.info(line), now = Date.now) {
     const projects = new Map();
+    function retryResponse(seconds) {
+        return {status: 429, headers: {'content-type': 'application/json', 'retry-after': String(seconds)},
+            body: Readable.from([Buffer.from(JSON.stringify({error: {code: 429, status: 'RESOURCE_EXHAUSTED',
+                message: 'US ingress cycle finished; retry in ' + seconds + 's'}}))])};
+    }
     return async function route(target, arg, send) {
         const url = new URL(target);
         const match = /^\/v1(?:beta1)?\/projects\/([^/]+)\/locations\/global\/publishers\/google\/models\/[^/]+:(?:streamGenerateContent|generateContent)$/.exec(url.pathname);
@@ -55,29 +60,42 @@ function createRoute(resolve = addresses, log = line => console.info(line), now 
         const project = match[1];
         const start = now();
         for (const [id, state] of projects) if (state.expires <= start) projects.delete(id);
-        const state = projects.get(project) ?? {cooling: new Map(), delay: 0, retryAt: 0};
-        if (start < state.retryAt) {
-            const seconds = Math.ceil((state.retryAt - start) / 1000);
-            return {status: 429, headers: {'content-type': 'application/json', 'retry-after': String(seconds)},
-                body: Readable.from([Buffer.from(JSON.stringify({error: {code: 429, status: 'RESOURCE_EXHAUSTED',
-                    message: 'US ingress cycle finished; retry in ' + seconds + 's'}}))])};
-        }
-        state.expires = start + TTL;
-        projects.set(project, state);
-        const cooling = state.cooling;
-        for (const [key, until] of cooling) if (until <= start) cooling.delete(key);
-        const used = new Set();
-        let last;
+        const existing = projects.get(project);
+        if (start < existing?.retryAt) return retryResponse(Math.ceil((existing.retryAt - start) / 1000));
+        const groups = [];
         for (const [region, subnet] of REGIONS) {
             arg.signal.throwIfAborted();
-            const key = region;
-            if (cooling.has(key)) continue;
-            let ips;
-            try { ips = await resolve(subnet, arg.signal); }
-            catch { arg.signal.throwIfAborted(); continue; }
-            const ip = ips.find(ip => !used.has(ip) && !cooling.has(ip));
-            if (!ip) continue;
-            used.add(ip);
+            try { groups.push({region, ips: [...new Set(await resolve(subnet, arg.signal))].filter(isIPv4).sort()}); }
+            catch { arg.signal.throwIfAborted(); }
+        }
+        // Interleave DNS hints, retaining every unique address, not just their first records.
+        const candidates = [];
+        const seen = new Set();
+        const depth = Math.max(0, ...groups.map(g => g.ips.length));
+        for (let i = 0; i < depth; i++) {
+            for (const {region, ips} of groups) {
+                const ip = ips[i];
+                if (ip && !seen.has(ip)) { seen.add(ip); candidates.push({region, ip}); }
+            }
+        }
+        if (!candidates.length) throw new Error('Vertex ingress: no US DNS candidate available');
+        // DNS resolution can overlap another request finishing its cycle.
+        const state = projects.get(project) ?? {cooling: new Map(), delay: 0, retryAt: 0, lastStartIp: null};
+        if (now() < state.retryAt) return retryResponse(Math.ceil((state.retryAt - now()) / 1000));
+        state.expires = now() + TTL;
+        projects.set(project, state);
+        const cooling = state.cooling;
+        for (const [key, until] of cooling) if (until <= now()) cooling.delete(key);
+        const offset = (candidates.findIndex(c => c.ip === state.lastStartIp) + 1) % candidates.length;
+        const ordered = [...candidates.slice(offset), ...candidates.slice(0, offset)];
+        let firstIp;
+        let last;
+        let attempts = 0;
+        for (const {region, ip} of ordered) {
+            arg.signal.throwIfAborted();
+            if (cooling.get(ip) > now()) continue;
+            if (!firstIp) { firstIp = ip; state.lastStartIp = ip; }
+            attempts++;
             const response = await send(target, {...arg, ingressIp: ip});
             log('[vertex-ingress] ' + region + ' ' + ip + ' status=' + response.status);
             if (response.status !== 429 || response.headers['retry-after'] !== undefined || !await inspect429(response)) {
@@ -87,20 +105,20 @@ function createRoute(resolve = addresses, log = line => console.info(line), now 
             last = response;
             const until = now() + TTL;
             state.expires = until;
-            cooling.set(key, until);
             cooling.set(ip, until);
         }
-        if (last && projects.get(project) === state && REGIONS.every(([name]) => cooling.get(name) > now())) {
+        if (projects.get(project) === state && candidates.every(({ip}) => cooling.get(ip) > now())) {
             // Detach this cycle so late completions cannot cool the next cycle's candidates.
             const delay = Math.min(60000, (state.delay * 2) || 5000);
-            projects.set(project, {cooling: new Map(), delay, retryAt: now() + delay, expires: now() + TTL});
+            projects.set(project, {cooling: new Map(), delay, retryAt: now() + delay,
+                expires: now() + TTL, lastStartIp: state.lastStartIp});
+            log('[vertex-ingress] cycle-exhausted candidates=' + candidates.length + ' attempted=' + attempts + ' retry-after=' + delay / 1000);
+            if (!last) return retryResponse(delay / 1000);
             last.headers = {...last.headers, 'retry-after': String(delay / 1000)};
         }
         if (last) return last;
-        if (REGIONS.some(([name]) => cooling.has(name))) {
-            return {status: 429, headers: {'content-type': 'application/json'}, body: Readable.from([Buffer.from(JSON.stringify({error: {code: 429, status: 'RESOURCE_EXHAUSTED', message: 'No available US ingress outside cooldown'}}))])};
-        }
-        throw new Error('Vertex ingress: no US DNS candidate available');
+        const current = projects.get(project);
+        return retryResponse(Math.max(1, Math.ceil(((current?.retryAt || now() + 1000) - now()) / 1000)));
     };
 }
 module.exports = {createRoute, addresses, REGIONS};

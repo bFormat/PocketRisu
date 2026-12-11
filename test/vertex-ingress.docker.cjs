@@ -6,12 +6,17 @@ const {once} = require('node:events');
 const {createModelJobs} = require('/app/server/node/model-jobs.cjs');
 const host = 'aiplatform.googleapis.com';
 const subnets = ['34.72.0.0/16', '34.82.0.0/16', '34.86.0.0/16'];
+const groups = [Array.from({length:10}, (_,i)=>i+1),
+    Array.from({length:9}, (_,i)=>i+11), Array.from({length:7}, (_,i)=>i+20)];
+const ordered = [];
+const sorted = groups.map(g => g.map(i=>'127.0.0.'+i).sort());
+for (let i=0;i<10;i++) for (const g of sorted) if (g[i]) ordered.push(Number(g[i].split('.').pop()));
 let mode, seen = [];
 global.fetch = async url => {
     assert.equal(url.hostname, 'dns.google');
     const index = subnets.indexOf(url.searchParams.get('edns_client_subnet'));
     assert(index >= 0);
-    return Response.json({Status: 0, Answer: [{type: 1, TTL: 600, data: '127.0.0.' + (index+1)}]});
+    return Response.json({Status: 0, Answer: groups[index].map(i=>({type:1,TTL:600,data:'127.0.0.'+i}))});
 };
 const body = '{"contents":[]}';
 const success = 'data: {"test":true}\n\n';
@@ -25,7 +30,8 @@ const server = https.createServer({key:fs.readFileSync('/tmp/key'),cert:fs.readF
     assert.equal(Buffer.concat(chunks).toString(), body);
     const ip = req.socket.localAddress;
     seen.push(ip);
-    if (mode === 'all' || mode === 'quota' || mode === 'retry-after' || ip === '127.0.0.1') {
+    if (mode === 'all' || mode === 'quota' || mode === 'retry-after' || ip === '127.0.0.1' ||
+        (mode === 'last' && ip !== '127.0.0.' + ordered.at(-1))) {
         res.writeHead(429, mode === 'retry-after' ? {'retry-after':'10'} : {});
         res.end(failure(mode === 'quota' ? 'Quota exceeded' : 'Resource exhausted. Please try again later.'));
     } else res.end(success);
@@ -44,11 +50,14 @@ const server = https.createServer({key:fs.readFileSync('/tmp/key'),cert:fs.readF
         assert.equal(fs.readFileSync(store.journalPath(job.jobId),'utf8'), expected);
     }
     try {
-        await run('one','normal',[1,2],success);
-        await run('one','normal',[2],success);
+        await run('one','normal',[1,11],success);
+        await run('one','normal',[11],success);
+        await run('one','normal',[20],success);
         await run('two','quota',[1],failure('Quota exceeded'));
         await run('three','retry-after',[1],failure('Resource exhausted. Please try again later.'));
-        await run('four','all',[1,2,3],failure('Resource exhausted. Please try again later.'));
-        console.log('PASS: TLS SNI/Host, payload, failover journal, cooldown, quota, Retry-After, exhaustion');
+        assert.equal(new Set(ordered).size, 26);
+        await run('four','all',ordered,failure('Resource exhausted. Please try again later.'));
+        await run('five','last',ordered,success);
+        console.log('PASS: 26-IP TLS failover, last-candidate success, rotation, payload, journal, cooldown, quota, Retry-After');
     } finally {store.close(); server.close();}
 })().catch(err => {console.error(err); process.exitCode=1; server.close();});

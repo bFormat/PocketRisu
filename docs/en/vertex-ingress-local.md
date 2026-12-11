@@ -14,14 +14,20 @@ generateContent and streamGenerateContent resolve the official hostname with
 US ECS hints (central, west, east). DNS A records are cached for at most ten
 minutes. The destination IP can change; TLS hostname and request URL do not.
 Labels identify the DNS hints, not where Google performs inference.
-Capacity-related 429s put the project/region and project/IP on cooldown for
-ten minutes while other candidates remain. After capacity errors on all three
-hints, the project's region and IP cooldowns reset together. The current job
+All A records from all three hints are deduplicated and interleaved into a
+candidate pool. The pool size follows DNS; it is not capped at three or fixed
+at 26. Each request tries each eligible IP at most once, stopping on success.
+Subsequent requests start after the previous request's first attempted IP.
+Capacity-related 429s put only the project/IP on cooldown for ten minutes
+while other candidates remain; other IPs from the same hint remain eligible.
+After capacity errors exhaust the current pool, the project's IP cooldowns
+reset together without resetting its rotation position. The current job
 returns the last 429. A new job may try again after 5 seconds; consecutive
 failed cycles double this delay up to 60 seconds. Success resets the delay.
 No second account is used. A server Retry-After, quota error,
 unknown 429, or started success stream is returned without trying another IP.
-Region/IP cooldowns and DNS caches reset when the process restarts.
+IP cooldowns, rotation and DNS caches reset when the process restarts.
+Only candidate counts, IPs, DNS hint labels and status codes are logged.
 
     docker compose -f compose.vertex.yaml logs -f app
 
